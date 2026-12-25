@@ -1,4 +1,5 @@
-name: Build MR3020 16MB USB
+
+name: Build OpenWrt 23.05.6 MR3020 v1 16MB + AR9271
 
 on:
   workflow_dispatch:
@@ -8,80 +9,178 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Free space
-        uses: jlumbroso/free-disk-space@main
-
-      - name: Install deps
+      - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libncursesw5-dev libssl-dev libelf-dev bc python3-setuptools rsync swig unzip zlib1g-dev file wget cpio
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
+            python3 python3-setuptools python3-distutils python3-pyelftools \
+            rsync swig unzip zlib1g-dev file wget curl time
 
-      - name: Clone OpenWrt
+      - name: Clone OpenWrt 23.05.6
         run: |
-          git clone --depth 1 -b openwrt-25.12 https://github.com/openwrt/openwrt.git openwrt
+          git clone --depth 1 --branch v23.05.6 \
+            https://github.com/openwrt/openwrt.git openwrt
+
+      - name: Patch MR3020 for 16MB flash
+        run: |
+          cd openwrt
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          image = Path("target/linux/ath79/image/tiny-tp-link.mk")
+          s = image.read_text()
+
+          start = s.index("define Device/tplink_tl-mr3020-v1")
+          end = s.index("endef", start)
+          block = s[start:end]
+
+          assert "$(Device/tplink-4mlzma)" in block
+          assert "IMAGE_SIZE := 3840k" in block
+
+          block = block.replace(
+              "$(Device/tplink-4mlzma)",
+              "$(Device/tplink-16mlzma)",
+              1
+          )
+          block = re.sub(
+              r"^\s*IMAGE_SIZE := 3840k\s*\n",
+              "",
+              block,
+              flags=re.M
+          )
+
+          s = s[:start] + block + s[end:]
+          image.write_text(s)
+
+          dts = Path("target/linux/ath79/dts/ar9331_tplink_tl-mr3020-v1.dts")
+          s = dts.read_text()
+
+          assert "reg = <0x020000 0x3c0000>;" in s
+          s = s.replace(
+              "reg = <0x020000 0x3c0000>;",
+              "reg = <0x020000 0xfd0000>;",
+              1
+          )
+
+          config = re.compile(
+              r"\n\s*partition@3e0000\s*\{.*?\n\s*\};\n",
+              re.S
+          )
+          s, count = config.subn("\n", s, count=1)
+          assert count == 1
+
+          assert "art: partition@3f0000 {" in s
+          s = s.replace(
+              "art: partition@3f0000 {",
+              "art: partition@ff0000 {",
+              1
+          )
+
+          assert "reg = <0x3f0000 0x010000>;" in s
+          s = s.replace(
+              "reg = <0x3f0000 0x010000>;",
+              "reg = <0xff0000 0x010000>;",
+              1
+          )
+
+          s = s.replace(
+              "/* Spansion S25FL032PIF SPI flash */",
+              "/* W25Q128 16 MiB SPI flash */"
+          )
+
+          dts.write_text(s)
+          PY
+
+          echo "===== IMAGE PROFILE ====="
+          sed -n '/define Device\/tplink_tl-mr3020-v1/,/endef/p' \
+            target/linux/ath79/image/tiny-tp-link.mk
+
+          echo "===== FLASH PARTITIONS ====="
+          grep -n -A18 -B3 'partition@20000' \
+            target/linux/ath79/dts/ar9331_tplink_tl-mr3020-v1.dts
+
+      - name: Update feeds
+        run: |
           cd openwrt
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Patch
+      - name: Configure MR3020 USB and AR9271
         run: |
           cd openwrt
-          DTS=target/linux/ath79/dts/ar9331_tplink_tl-mr3020-v1.dts
-          sed -i 's/0x3d0000/0xfd0000/g; s/0x3c0000/0xfd0000/g; s/0x3f0000/0xff0000/g; s/0x3e0000/0xfe0000/g' "$DTS"
-          if ! grep -q "reg_usb_vbus" "$DTS"; then
-            printf '\n/ {\n\treg_usb_vbus: reg_usb_vbus {\n\t\tcompatible = "regulator-fixed";\n\t\tregulator-name = "usb_vbus";\n\t\tregulator-min-microvolt = <5000000>;\n\t\tregulator-max-microvolt = <5000000>;\n\t\tgpio = <&gpio 8 GPIO_ACTIVE_HIGH>;\n\t\tenable-active-high;\n\t\tregulator-always-on;\n\t};\n};\n' >> "$DTS"
-          else
-            printf '\n&reg_usb_vbus { regulator-always-on; };\n' >> "$DTS"
-          fi
-          printf '\n&usb { dr_mode = "host"; vbus-supply = <&reg_usb_vbus>; status = "okay"; };\n&usb_phy { status = "okay"; };\n' >> "$DTS"
-
-          MK=target/linux/ath79/image/tiny-tp-link.mk
-          sed -i 's/\$(Device\/tplink-16mlzma)/$(Device\/tplink-4mlzma)/g' "$MK"
-          awk '
-            /define Device\/tplink_tl-mr3020-v1/ { f=1 }
-            { print }
-            f && /\$\(Device\/tplink-4mlzma\)/ {
-              print "\tTPLINK_FLASHLAYOUT := 16MLzma"
-              print "\tIMAGE_SIZE := 16128k"
-              print "\tKERNEL_SIZE := 6144k"
-              f=0
-            }
-          ' "$MK" > "$MK.tmp" && mv "$MK.tmp" "$MK"
-
-          KCFG=target/linux/ath79/tiny/config-default
-          sed -i '/CONFIG_USB_CHIPIDEA_HOST/d; /CONFIG_ATH9K_HTC/d; /CONFIG_PHY_ATH79_USB/d' "$KCFG"
-          printf 'CONFIG_USB_CHIPIDEA_HOST=y\nCONFIG_PHY_ATH79_USB=m\nCONFIG_ATH9K_HTC=m\n' >> "$KCFG"
-
-      - name: Config
-        run: |
-          cd openwrt
-          cat << 'EOF' > .config
+          cat > .config <<'EOF'
           CONFIG_TARGET_ath79=y
           CONFIG_TARGET_ath79_tiny=y
           CONFIG_TARGET_ath79_tiny_DEVICE_tplink_tl-mr3020-v1=y
-          CONFIG_TARGET_ROOTFS_SQUASHFS=y
-          CONFIG_PACKAGE_luci=y
-          CONFIG_PACKAGE_luci-i18n-base-ru=y
-          CONFIG_PACKAGE_ca-bundle=y
+
           CONFIG_PACKAGE_kmod-usb-chipidea2=y
-          CONFIG_PACKAGE_kmod-usb-ehci=y
-          CONFIG_PACKAGE_kmod-phy-ath79-usb=y
           CONFIG_PACKAGE_kmod-ath9k-htc=y
           CONFIG_PACKAGE_ath9k-htc-firmware=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_wpad-basic-mbedtls=y
+          CONFIG_PACKAGE_usbutils=y
           EOF
-          rm -rf tmp
+
           make defconfig
 
-      - name: Compile
+          echo "===== TARGET ====="
+          grep -E '^CONFIG_TARGET_ath79' .config
+
+          echo "===== USB AND WIFI ====="
+          grep -E '^CONFIG_PACKAGE_(kmod-usb-chipidea2|kmod-ath9k-htc|ath9k-htc-firmware|iw|wpad-basic-mbedtls|usbutils)=' .config
+
+      - name: Download sources
         run: |
           cd openwrt
-          make download -j8
-          make -j$(nproc) || make -j1 V=s
+          make download -j2
 
-      - name: Upload
+      - name: Compile firmware
+        run: |
+          cd openwrt
+          set -o pipefail
+          make -j2 V=s 2>&1 | tee build.log
+
+      - name: Verify installable images
+        run: |
+          cd openwrt
+
+          echo "===== ALL BINARIES ====="
+          find bin/targets/ath79/tiny -maxdepth 1 \
+            -type f -name '*.bin' -exec ls -lh {} \;
+
+          echo "===== SYSUPGRADE IMAGE ====="
+          find bin/targets/ath79/tiny -maxdepth 1 \
+            -type f -name '*sysupgrade.bin' -print -quit | grep .
+
+          echo "===== FACTORY IMAGE ====="
+          find bin/targets/ath79/tiny -maxdepth 1 \
+            -type f -name '*factory.bin' -print -quit | grep .
+
+      - name: Upload firmware
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: OpenWrt_MR3020_16MB_USB
-          path: openwrt/bin/targets/ath79/tiny/*.bin
+          name: MR3020-v1-16MB-OpenWrt-23.05.6-AR9271
+          if-no-files-found: error
+          path: |
+            openwrt/bin/targets/ath79/tiny/*sysupgrade.bin
+            openwrt/bin/targets/ath79/tiny/*factory.bin
+            openwrt/bin/targets/ath79/tiny/*.manifest
+            openwrt/bin/targets/ath79/tiny/profiles.json
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MR3020-build-diagnostics
+          if-no-files-found: ignore
+          path: |
+            openwrt/build.log
+            openwrt/.config
+            openwrt/target/linux/ath79/image/tiny-tp-link.mk
+            openwrt/target/linux/ath79/dts/ar9331_tplink_tl-mr3020-v1.dts
